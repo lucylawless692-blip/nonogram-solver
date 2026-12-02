@@ -19,6 +19,15 @@ Node 22, with no dependencies beyond Node's built-in modules.
    line completions counted and enumerated through the same automata —
    propagating after every guess and backtracking on contradiction.
 
+5. **Annealing fallback.** For the hard, near-random puzzles where exact
+   search stalls, a deterministic annealing phase takes over: every row
+   always holds an exact completion of its clue (encoded by its blocks'
+   start positions), and moves shift one block within its slack to reduce
+   the total run-edit distance of the columns from their clues. A grid at
+   energy zero satisfies every clue. The phase uses a fixed-seed PRNG and a
+   fixed proposal budget; if it falls short, the exact search's best
+   partial grid is answered instead.
+
 ## Determinism
 
 The program reads no clock and uses no randomness. Search effort is metered
