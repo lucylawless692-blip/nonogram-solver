@@ -11,13 +11,19 @@
 //      This is exact: it finds every consequence of the line's clue alone.
 //   3. Propagation applies line deduction to a worklist of lines until a fixed
 //      point: every newly forced cell enqueues the line that crosses it.
-//   4. When propagation stalls with cells still unknown, the solver searches.
-//      It counts the consistent completions of the tightest lines through the
-//      same automata and branches on the line with the fewest completions:
-//      each completion is applied whole and propagated, backtracking on
-//      contradiction. When a line still has too many completions it branches
-//      on a single cell of that line, majority value first. The puzzles are
-//      guaranteed solvable, so the search always has a target.
+//   4. When propagation stalls with cells still unknown, the solver probes:
+//      every unknown cell is tried both ways with propagation, and cells
+//      both trials agree on are fixed (or a contradiction fixes the cell
+//      the other way). Probing runs inside a depth-first search at shallow
+//      depth; deeper nodes settle with plain propagation. A puzzle where
+//      probing does not cascade keeps its budget for the older search.
+//   5. The older search counts the consistent completions of the tightest
+//      lines through the same automata and branches on the line with the
+//      fewest completions: each completion is applied whole and propagated,
+//      backtracking on contradiction. When a line still has too many
+//      completions it branches on a single cell of that line, majority
+//      value first. The puzzles are guaranteed solvable, so the search
+//      always has a target.
 //
 // Determinism: the program reads no clock and no randomness. Search effort is
 // metered in deterministic work units (line cells examined), never in time, so
@@ -316,9 +322,12 @@ interface Solver {
   workBudget: number;
   best: Int8Array;
   bestUnknowns: number;
+  allLines: number[];
 }
 
 function makeSolver(puzzle: Puzzle, workBudget: number): Solver {
+  const allLines: number[] = [];
+  for (let ln = 0; ln < puzzle.height + puzzle.width; ln++) allLines.push(ln);
   return {
     puzzle,
     rowMachines: puzzle.rowClues.map(buildMachine),
@@ -327,17 +336,33 @@ function makeSolver(puzzle: Puzzle, workBudget: number): Solver {
     workBudget,
     best: new Int8Array(puzzle.width * puzzle.height),
     bestUnknowns: puzzle.width * puzzle.height + 1,
+    allLines,
   };
 }
 
 const lineCells = new Int8Array(MAX_LINE);
 const lineForced = new Int8Array(MAX_LINE);
 
+const PROP_OK = 0;
+const PROP_CONTRA = 1;
+const PROP_OVER = 2;
+
+// Probing records the cells propagation fixes while it runs, so a trial's
+// consequences can be compared with another trial's without scanning the
+// whole grid. A cell is recorded at most once per propagation: it is only
+// ever set while UNKNOWN.
+let trackChanges = false;
+const changedCells = new Int32Array(8192);
+let changedCount = 0;
+
 /**
  * Propagate `grid` from the given seed lines to a fixed point.
- * Returns false on contradiction. Counts unknowns left when `count` is set.
+ * Returns PROP_OK, PROP_CONTRA (a line has no consistent completion), or
+ * PROP_OVER (the work budget ran out mid-propagation). Callers that only
+ * need "did it settle" treat CONTRA and OVER alike; probing trials must
+ * tell them apart, because an over-budget trial is not a contradiction.
  */
-function propagate(sv: Solver, grid: Int8Array, seeds: number[]): boolean {
+function propagate(sv: Solver, grid: Int8Array, seeds: number[]): number {
   const { width, height } = sv.puzzle;
   const totalLines = height + width;
   const inQueue = new Uint8Array(totalLines);
@@ -362,8 +387,8 @@ function propagate(sv: Solver, grid: Int8Array, seeds: number[]): boolean {
       for (let i = 0; i < n; i++) lineCells[i] = grid[i * width + idx]!;
     }
     sv.work += n * machine.states;
-    if (sv.work > sv.workBudget) return false;
-    if (deduceLine(machine, lineCells, n, lineForced) === CONTRA) return false;
+    if (sv.work > sv.workBudget) return PROP_OVER;
+    if (deduceLine(machine, lineCells, n, lineForced) === CONTRA) return PROP_CONTRA;
     for (let i = 0; i < n; i++) {
       const v = lineForced[i]!;
       if (v !== UNKNOWN && lineCells[i] === UNKNOWN) {
@@ -377,6 +402,7 @@ function propagate(sv: Solver, grid: Int8Array, seeds: number[]): boolean {
           cross = i;
         }
         grid[cellIndex] = v;
+        if (trackChanges) changedCells[changedCount++] = cellIndex;
         if (inQueue[cross] === 0) {
           inQueue[cross] = 1;
           queue.push(cross);
@@ -384,7 +410,7 @@ function propagate(sv: Solver, grid: Int8Array, seeds: number[]): boolean {
       }
     }
   }
-  return true;
+  return PROP_OK;
 }
 
 function countUnknowns(grid: Int8Array): number {
@@ -497,7 +523,7 @@ function search(sv: Solver, grid: Int8Array): Int8Array | null {
     for (const value of [FILLED, EMPTY]) {
       const child = grid.slice();
       child[cellIndex] = value;
-      if (propagate(sv, child, seeds)) {
+      if (propagate(sv, child, seeds) === PROP_OK) {
         const solved = search(sv, child);
         if (solved !== null) return solved;
       }
@@ -532,7 +558,7 @@ function search(sv: Solver, grid: Int8Array): Int8Array | null {
     for (const completion of completions) {
       const child = grid.slice();
       applyLine(sv, child, branchLine, completion);
-      if (propagate(sv, child, seeds)) {
+      if (propagate(sv, child, seeds) === PROP_OK) {
         const solved = search(sv, child);
         if (solved !== null) return solved;
       }
@@ -567,10 +593,249 @@ function search(sv: Solver, grid: Int8Array): Int8Array | null {
   for (const value of order) {
     const child = grid.slice();
     child[cellIndex] = value;
-    if (propagate(sv, child, seeds)) {
+    if (propagate(sv, child, seeds) === PROP_OK) {
       const solved = search(sv, child);
       if (solved !== null) return solved;
     }
+    if (sv.work > sv.workBudget) return null;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Probing: the attack that cracks puzzles where plain propagation stalls.
+// For each unknown cell, in tightest-line-first order, both values are tried
+// with propagation. When one value contradicts, the cell is fixed to the
+// other (and the whole propagated trial grid is kept); when both succeed,
+// any cell both trials agree on is fixed too. Agreements are what make
+// probing strong: a single pass can fix most of a puzzle that line solving
+// alone leaves untouched, because each trial carries the consequences of a
+// guess through both dimensions at once. Rounds repeat while anything is
+// fixed. Probing is adaptive: it is only worth its cost while it keeps
+// fixing cells, so the search below probes at shallow depth and falls back
+// to plain propagation deeper down, and a puzzle where probing fixes almost
+// nothing keeps its budget for the older exact search and the annealing
+// phase instead.
+// ---------------------------------------------------------------------------
+
+const PROBE_MAX_ROUNDS = 6;
+const probeStamp = new Int32Array(8192);
+const probeStampVal = new Int8Array(8192);
+let probeGen = 0;
+
+/** Unknown cells, tightest lines first (rows and columns interleaved by size). */
+function probeOrder(sv: Solver, grid: Int8Array): number[] {
+  const { width, height } = sv.puzzle;
+  const counts: { ln: number; c: number }[] = [];
+  for (let y = 0; y < height; y++) {
+    let c = 0;
+    const base = y * width;
+    for (let x = 0; x < width; x++) if (grid[base + x] === UNKNOWN) c++;
+    if (c > 0) counts.push({ ln: y, c });
+  }
+  for (let x = 0; x < width; x++) {
+    let c = 0;
+    for (let y = 0; y < height; y++) if (grid[y * width + x] === UNKNOWN) c++;
+    if (c > 0) counts.push({ ln: height + x, c });
+  }
+  counts.sort((a, b) => a.c - b.c || a.ln - b.ln);
+  const seen = new Uint8Array(width * height);
+  const out: number[] = [];
+  for (const { ln } of counts) {
+    if (ln < height) {
+      const base = ln * width;
+      for (let x = 0; x < width; x++) {
+        if (grid[base + x] === UNKNOWN && seen[base + x] === 0) {
+          seen[base + x] = 1;
+          out.push(base + x);
+        }
+      }
+    } else {
+      const x = ln - height;
+      for (let y = 0; y < height; y++) {
+        const cell = y * width + x;
+        if (grid[cell] === UNKNOWN && seen[cell] === 0) {
+          seen[cell] = 1;
+          out.push(cell);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+type ProbeStatus = 'solved' | 'contradiction' | 'stuck';
+
+/**
+ * Probe `grid` in place. Returns the outcome and how many cells probing
+ * fixed: 'solved' when the grid is complete, 'contradiction' when no
+ * solution extends it, and 'stuck' when the trial budget or the work
+ * budget runs out, or when a round fixes almost nothing (probing is not
+ * cascading on this puzzle, so further rounds would waste the budget).
+ * `maxTrials` caps the number of single-cell trials (two per cell tried).
+ */
+function probe(sv: Solver, grid: Int8Array, maxTrials: number): { status: ProbeStatus; fixed: number } {
+  const { width, height } = sv.puzzle;
+  const settled = propagate(sv, grid, sv.allLines);
+  if (settled === PROP_CONTRA) return { status: 'contradiction', fixed: 0 };
+  if (settled === PROP_OVER) return { status: 'stuck', fixed: 0 };
+  const startUnknowns = countUnknowns(grid);
+  if (startUnknowns === 0) return { status: 'solved', fixed: 0 };
+  let trials = 0;
+  for (let round = 0; round < PROBE_MAX_ROUNDS; round++) {
+    const roundUnknowns = countUnknowns(grid);
+    let changed = false;
+    const order = probeOrder(sv, grid);
+    for (const cell of order) {
+      if (grid[cell] !== UNKNOWN) continue;
+      if (trials >= maxTrials || sv.work > sv.workBudget) return { status: 'stuck', fixed: startUnknowns - countUnknowns(grid) };
+      const y = Math.floor(cell / width);
+      const x = cell - y * width;
+      const seeds = [y, height + x];
+      const gF = grid.slice();
+      gF[cell] = FILLED;
+      trackChanges = true;
+      changedCount = 0;
+      const okF = propagate(sv, gF, seeds);
+      const nF = changedCount;
+      const changedF = changedCells.slice(0, nF);
+      trackChanges = false;
+      if (okF === PROP_OVER) return { status: 'stuck', fixed: startUnknowns - countUnknowns(grid) };
+      trials++;
+      const gE = grid.slice();
+      gE[cell] = EMPTY;
+      trackChanges = true;
+      changedCount = 0;
+      const okE = propagate(sv, gE, seeds);
+      const nE = changedCount;
+      const changedE = changedCells.slice(0, nE);
+      trackChanges = false;
+      if (okE === PROP_OVER) return { status: 'stuck', fixed: startUnknowns - countUnknowns(grid) };
+      trials++;
+      if (okF === PROP_CONTRA && okE === PROP_CONTRA) return { status: 'contradiction', fixed: startUnknowns - countUnknowns(grid) };
+      if (okF === PROP_CONTRA) {
+        grid.set(gE);
+        changed = true;
+        continue;
+      }
+      if (okE === PROP_CONTRA) {
+        grid.set(gF);
+        changed = true;
+        continue;
+      }
+      if (countUnknowns(gF) === 0) {
+        grid.set(gF);
+        return { status: 'solved', fixed: startUnknowns };
+      }
+      if (countUnknowns(gE) === 0) {
+        grid.set(gE);
+        return { status: 'solved', fixed: startUnknowns };
+      }
+      // Cells both trials agree on, among the cells the trials changed.
+      if (nF > 0 && nE > 0) {
+        probeGen++;
+        for (let i = 0; i < nE; i++) {
+          const c = changedE[i]!;
+          probeStamp[c] = probeGen;
+          probeStampVal[c] = gE[c]!;
+        }
+        let agreed = false;
+        const seeds: number[] = [];
+        for (let i = 0; i < nF; i++) {
+          const c = changedF[i]!;
+          if (probeStamp[c] === probeGen && gF[c] === probeStampVal[c] && grid[c] === UNKNOWN) {
+            grid[c] = gF[c]!;
+            agreed = true;
+            seeds.push(Math.floor(c / width), height + (c % width));
+          }
+        }
+        if (agreed) {
+          changed = true;
+          // Only the lines crossing newly agreed cells can force more.
+          const again = propagate(sv, grid, seeds);
+          if (again === PROP_CONTRA) return { status: 'contradiction', fixed: startUnknowns - countUnknowns(grid) };
+          if (again === PROP_OVER) return { status: 'stuck', fixed: startUnknowns - countUnknowns(grid) };
+          if (countUnknowns(grid) === 0) return { status: 'solved', fixed: startUnknowns };
+        }
+      }
+    }
+    if (!changed) break;
+    if (countUnknowns(grid) === 0) return { status: 'solved', fixed: startUnknowns };
+    // A round that fixes almost nothing means probing is not cascading on
+    // this puzzle: stop now instead of spending more rounds on it.
+    const fixedThisRound = roundUnknowns - countUnknowns(grid);
+    if (fixedThisRound < Math.max(5, Math.floor(roundUnknowns / 100))) {
+      return { status: 'stuck', fixed: startUnknowns - countUnknowns(grid) };
+    }
+  }
+  return { status: 'stuck', fixed: startUnknowns - countUnknowns(grid) };
+}
+
+/** The first unknown cell of the line with the fewest unknown cells. */
+function branchCell(sv: Solver, grid: Int8Array): number {
+  const { width, height } = sv.puzzle;
+  let best = -1;
+  let bestCount = Infinity;
+  for (let y = 0; y < height; y++) {
+    let n = 0;
+    let first = -1;
+    const base = y * width;
+    for (let x = 0; x < width; x++) {
+      if (grid[base + x] === UNKNOWN) {
+        n++;
+        if (first < 0) first = base + x;
+      }
+    }
+    if (n > 0 && n < bestCount) {
+      bestCount = n;
+      best = first;
+    }
+  }
+  for (let x = 0; x < width; x++) {
+    let n = 0;
+    let first = -1;
+    for (let y = 0; y < height; y++) {
+      if (grid[y * width + x] === UNKNOWN) {
+        n++;
+        if (first < 0) first = y * width + x;
+      }
+    }
+    if (n > 0 && n < bestCount) {
+      bestCount = n;
+      best = first;
+    }
+  }
+  return best;
+}
+
+/**
+ * Depth-first search with probing. Probing runs at depths up to
+ * `probeDepth`; deeper nodes settle with plain propagation, where probing
+ * has already done its work and its per-node cost would dominate. The
+ * branch order is FILLED first, then EMPTY.
+ */
+function searchProbe(sv: Solver, grid: Int8Array, depth: number, probeDepth: number, maxTrials: number): Int8Array | null {
+  if (depth <= probeDepth) {
+    const st = probe(sv, grid, maxTrials);
+    if (st.status === 'contradiction') return null;
+    if (st.status === 'solved') return grid;
+  } else if (propagate(sv, grid, sv.allLines) !== PROP_OK) {
+    return null;
+  }
+  if (sv.work > sv.workBudget) return null;
+  const unknowns = countUnknowns(grid);
+  if (unknowns < sv.bestUnknowns) {
+    sv.bestUnknowns = unknowns;
+    sv.best.set(grid);
+  }
+  if (unknowns === 0) return grid;
+  const cell = branchCell(sv, grid);
+  if (cell < 0) return grid;
+  for (const value of [FILLED, EMPTY]) {
+    const child = grid.slice();
+    child[cell] = value;
+    const solved = searchProbe(sv, child, depth + 1, probeDepth, maxTrials);
+    if (solved !== null) return solved;
     if (sv.work > sv.workBudget) return null;
   }
   return null;
@@ -580,17 +845,44 @@ const ANNEAL_PROPOSALS = 240_000;
 const ANNEAL_RESTARTS = 3;
 const ANNEAL_WORK_CHARGE = 20_000_000;
 
+const PROBE_DEPTH = 2;
+const PROBE_TRIALS = 20000;
+const PROBE_WORK_CAP = 220_000_000;
+const PROBE_SAMPLE_TRIALS = 1000;
+const PROBE_SAMPLE_MIN_FIXED = 10;
+
 function solvePuzzle(puzzle: Puzzle, workBudget: number): { grid: Int8Array; work: number } {
   const sv = makeSolver(puzzle, workBudget);
+  // Phase 1: probing depth-first search, on a capped slice of the budget,
+  // so a puzzle where probing does not cascade still leaves work for the
+  // older exact search below. Probing cracks puzzles where propagation
+  // stalls but trial agreements cascade; on the practice set it finishes
+  // the 44x43 instance that the older search could not.
   const grid = new Int8Array(puzzle.width * puzzle.height);
-  const allLines: number[] = [];
-  for (let ln = 0; ln < puzzle.height + puzzle.width; ln++) allLines.push(ln);
-  if (!propagate(sv, grid, allLines)) return { grid, work: sv.work };
-  const solved = search(sv, grid);
-  if (solved !== null) return { grid: solved, work: sv.work };
-  // Exact search stalled: hand over to the annealing phase. A zero-energy
-  // grid satisfies every clue by construction; if annealing falls short,
-  // the exact search's best partial grid is the answer instead.
+  const fullBudget = sv.workBudget;
+  sv.workBudget = Math.min(fullBudget, PROBE_WORK_CAP);
+  // Sample first: a short probe of the tightest lines. On puzzles where
+  // trial agreements cascade it fixes cells at once; on puzzles where it
+  // does not, the sample costs little and probing is skipped, keeping the
+  // budget for the older search and the annealing phase.
+  const sample = probe(sv, grid, PROBE_SAMPLE_TRIALS);
+  let probed: Int8Array | null = null;
+  if (sample.status === 'solved') probed = grid;
+  else if (sample.status !== 'contradiction' && sample.fixed >= PROBE_SAMPLE_MIN_FIXED) {
+    probed = searchProbe(sv, grid, 0, PROBE_DEPTH, PROBE_TRIALS);
+  }
+  sv.workBudget = fullBudget;
+  if (probed !== null) return { grid: probed, work: sv.work };
+  if (sample.status === 'contradiction') return { grid, work: sv.work };
+  // Phase 2: the older exact search, on a fresh grid, with what is left.
+  const grid2 = new Int8Array(puzzle.width * puzzle.height);
+  if (propagate(sv, grid2, sv.allLines) === PROP_OK) {
+    const solved = search(sv, grid2);
+    if (solved !== null) return { grid: solved, work: sv.work };
+  }
+  // Phase 3: the annealing phase. A zero-energy grid satisfies every clue
+  // by construction; if annealing falls short, the exact search's best
+  // partial grid is the answer instead.
   const annealed = anneal(puzzle, ANNEAL_PROPOSALS, ANNEAL_RESTARTS);
   const work = sv.work + ANNEAL_WORK_CHARGE;
   if (annealed.energy === 0) return { grid: annealed.grid, work };
@@ -807,8 +1099,8 @@ function anneal(puzzle: Puzzle, proposals: number, restarts: number): AnnealResu
 // finishes far inside the shared wall budget on one CPU.
 // ---------------------------------------------------------------------------
 
-const TOTAL_WORK = 320_000_000;
-const EXACT_WORK_CAP = 45_000_000;
+const TOTAL_WORK = 700_000_000;
+const EXACT_WORK_CAP = 120_000_000;
 const MIN_WORK_PER_PUZZLE = 3_000_000;
 
 function main(): void {
